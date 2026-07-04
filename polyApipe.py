@@ -504,69 +504,132 @@ def make_peak_hits_annotated_bams (input_bams, input_from_dir, polyA_peaks_gff, 
 
 
 #uses UR?
-def make_peak_hit_annotated_bam (input_bam, peaks_gff , peak_anno_bam, corrected_cell_barcode_tag, threads):
-    
-    #NB: multiple runs on the same bams with different annos could clobber each other if simultaneous!
-    # Due to how featurecounts names bams. (-o is only the counts table, not bams)
-    #  => temp feature counts directory based on feature name to avoid this.
+def make_peak_hit_annotated_bam(input_bam, peaks_gff, peak_anno_bam, corrected_cell_barcode_tag, threads):
+    """
+    Modified version that uses featureCounts CORE assignment file instead of annotated BAM.
+    This avoids the truncation issue with large BAMs.
+    """
 
-    temp_feature_counts_dir    = os.path.basename(peak_anno_bam)+"_"+os.path.basename(peaks_gff)+"_temp"
-    try:  
+    # Skip if output already exists
+    if os.path.exists(peak_anno_bam) and os.path.exists(peak_anno_bam + ".bai"):
+        print(peak_anno_bam + " already exists, skipping")
+        return
+
+    # Create temp directory for featureCounts output
+    temp_feature_counts_dir = os.path.basename(peak_anno_bam) + "_" + os.path.basename(peaks_gff) + "_temp"
+
+    try:
         os.mkdir(temp_feature_counts_dir)
-    except OSError:  
-        #sys.exit("Couldn't create temporary dir for featureCounts run (already exists?)"+temp_feature_counts_dir)
-        print("Couldn't create temporary dir for featureCounts run (already exists?)"+temp_feature_counts_dir)
+    except OSError:
+        print("Temp dir exists already: " + temp_feature_counts_dir)
 
-
-    # Run featureCounts
-    # Adds XT tag to bams:  XT:Z:1_16442_r
-    # -f count at local feature leve, not metafeature (gene)
+    # Step 1: Run featureCounts with -R CORE flag (creates text assignment file)
     print(input_bam + " running featureCounts")
-    temp_unfiltered            = os.path.join(temp_feature_counts_dir, os.path.splitext(os.path.basename(peak_anno_bam))[0]) # is an outputfile 
-    temp_unfiltered_bam        = os.path.join(temp_feature_counts_dir, os.path.basename(input_bam )+ ".featureCounts.bam") # bam named via input file, not -o
-    temp_unfiltered_summary    = temp_unfiltered + ".summary"
-    #saved_unfiltered_summary   = os.path.basename(temp_unfiltered) + "_count_totals.txt" #+"."+os.path.basename(peak_anno_bam)
-    
-    fc_cmd  = ["featureCounts", 
-               input_bam, 
-               "-t", "polyAends", "-g", "peak", "-F", "GTF", "-f", "-s", "1", "-R", "BAM",
-               "-T", str(threads),
-               "-a", peaks_gff,
-               "-o", temp_unfiltered  ]
-    ranok = subprocess.call( fc_cmd ) 
-    if not ranok == 0 :
-        sys.exit("Failed to run featureCounts correctly with cmd\n"+ " ".join(fc_cmd))
+    temp_counts_output = os.path.join(temp_feature_counts_dir, os.path.splitext(os.path.basename(peak_anno_bam))[0])
 
+    # Use -R CORE to get text assignment file
+    fc_cmd = ["featureCounts",
+               input_bam,              # input BAM
+               "-t", "polyAends",      # feature type
+               "-g", "peak",           # gene_id attribute
+               "-F", "GTF",            # annotation format
+               "-f",                   # feature level counting
+               "-s", "1",              # stranded
+               "-R", "CORE",           # CORE format for assignment file (text, not BAM)
+               "-T", str(threads),     # threads
+               "-a", peaks_gff,        # annotation file
+               "-o", temp_counts_output]  # output file
 
-    ## Filter out everythign without a CB tag (else umitools complains) - UR doesn't matter here.
-    # Also, filter out annthing without an annotation, as this dramamtically reduces the size of the bam (which aren't being kept anyway.)
-    # Then sort, because its much smaller now.
-    print(input_bam + " filtering")
-    #p1 = subprocess.Popen(["samtools","view","-h", temp_unfiltered_bam ],                                          stdout=subprocess.PIPE)
-    #p2 = subprocess.Popen(["grep", "-E", "'(^@)|(XT:Z:)'"],                                      stdin=p1.stdout,  stdout=subprocess.PIPE)
-    #p3 = subprocess.Popen(["grep", "-E", "'(^@)|("+corrected_cell_barcode_tag+":Z:)'"],          stdin=p2.stdout,  stdout=subprocess.PIPE)
-    #p4 = subprocess.Popen(["samtools", "sort",  "-@", str(threads) ,"-o", peak_anno_bam, "-"],   stdin=p3.stdout,  stdout=subprocess.PIPE)
-    #p4.communicate()
-    #
-    ## ^^^ These commands are not generating the output
-    subprocess.check_output("samtools view -h "+temp_unfiltered_bam+" | grep -E '(^@)|(XT:Z:)' | grep -E '(^@)|("+corrected_cell_barcode_tag+":Z:)' | samtools sort  -@ "+str(threads)+" -o "+peak_anno_bam+" -", shell=True)
+    print("Running: " + " ".join(fc_cmd))
+    ranok = subprocess.call(fc_cmd)
+    if not ranok == 0:
+        sys.exit("Failed to run featureCounts correctly with cmd\n" + " ".join(fc_cmd))
 
-        
-    # check output and cleanup
-    if not os.path.exists(peak_anno_bam) or os.stat(peak_anno_bam).st_size == 0 :
-        sys.exit("Failed to filter featureCounts output into annotated bam with cmd:\n" +
-                  "samtools view -h "+temp_unfiltered_bam+" | grep -E '(^@)|(XT:Z:)' | grep -E '(^@)|("+corrected_cell_barcode_tag+":Z:)' | samtools sort  -@ "+str(threads)+" -o "+peak_anno_bam+" -"   )
+    # Step 2: Parse the assignment file to get read->peak mappings
+    print(input_bam + " parsing featureCounts assignments")
+    assignment_file = temp_counts_output + ".bam.featureCounts"
+
+    if not os.path.exists(assignment_file):
+        sys.exit("Assignment file not found: " + assignment_file)
+
+    read_to_peak = {}
+    with open(assignment_file, 'r') as f:
+        for line in f:
+            parts = line.strip().split('\t')
+            if len(parts) >= 4 and parts[1] == "Assigned":
+                read_name = parts[0]
+                peak_name = parts[3]
+                read_to_peak[read_name] = peak_name
+
+    print("  Found " + str(len(read_to_peak)) + " assigned reads")
+
+    # Step 3: Create a filtered BAM with only assigned reads (and with XT tags)
+    print(input_bam + " creating filtered BAM with peak annotations")
+
+    inbam = pysam.AlignmentFile(input_bam, "rb", check_sq=False)  # Don't require index
+    outbam = pysam.AlignmentFile(peak_anno_bam + ".unsorted", "wb", template=inbam)
+
+    reads_processed = 0
+    reads_kept = 0
+
+    for read in inbam.fetch(until_eof=True):
+        reads_processed += 1
+
+        # Check if this read was assigned to a peak
+        if read.query_name in read_to_peak:
+            # Check if it has a cell barcode
+            try:
+                cb = read.get_tag(corrected_cell_barcode_tag)
+                # Add the XT tag with the peak assignment
+                read.set_tag("XT", read_to_peak[read.query_name], value_type='Z')
+                outbam.write(read)
+                reads_kept += 1
+            except KeyError:
+                # No cell barcode, skip
+                pass
+
+        if reads_processed % 1000000 == 0:
+            print("    Processed " + str(reads_processed/1000000) + "M reads, kept " + str(reads_kept))
+
+    inbam.close()
+    outbam.close()
+
+    print("  Kept " + str(reads_kept) + " reads with peaks and cell barcodes")
+
+    # Step 4: Sort the filtered BAM
+    print(input_bam + " sorting")
+
+    # Create temp directory for sort on scratch
+    sort_temp_dir = os.path.join(temp_feature_counts_dir, "sort_tmp")
+    os.makedirs(sort_temp_dir, exist_ok=True)
+
+    sort_cmd = ["samtools", "sort",
+                "-T", os.path.join(sort_temp_dir, "tmp"),  # temp prefix
+                "-@", str(threads),
+                "-m", "2G",
+                "-o", peak_anno_bam,
+                peak_anno_bam + ".unsorted"]
+
+    sort_result = subprocess.call(sort_cmd)
+    if sort_result != 0:
+        sys.exit("Failed to sort filtered BAM")
+
+    # Step 5: Index the sorted BAM
     pysam.index(peak_anno_bam)
-    if not os.path.exists(peak_anno_bam+".bai")       : sys.exit("No bam index made for file "+peak_anno_bam+" Something went wrong.")       
-            
+    if not os.path.exists(peak_anno_bam + ".bai"):
+        sys.exit("No bam index made for file " + peak_anno_bam)
+
     # Cleanup
-    try : 
-        os.remove(temp_unfiltered_summary )
-        os.remove(temp_unfiltered_bam)
-        os.remove(temp_unfiltered)
+    try:
+        os.remove(temp_counts_output)
+        os.remove(temp_counts_output + ".summary")
+        os.remove(assignment_file)
+        os.remove(peak_anno_bam + ".unsorted")
+        import shutil
+        shutil.rmtree(sort_temp_dir, ignore_errors=True)
         os.rmdir(temp_feature_counts_dir)
     except OSError as e:
-        warnings.warn("Unable to cleanup after featurecounts. Continuing.")
+        warnings.warn("Unable to cleanup: " + str(e))
 
 
 
